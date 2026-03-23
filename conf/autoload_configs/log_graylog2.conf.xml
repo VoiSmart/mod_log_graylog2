@@ -1,0 +1,35 @@
+<configuration name="log_graylog2.conf" description="Graylog2 GELF Logger">
+  <!-- emerg   - system is unusable  -->
+  <!-- alert   - action must be taken immediately  -->
+  <!-- crit    - critical conditions  -->
+  <!-- err     - error conditions  -->
+  <!-- warning - warning conditions  -->
+  <!-- notice  - normal, but significant, condition  -->
+  <!-- info    - informational message  -->
+  <!-- debug   - debug-level message -->
+  <settings>
+    <param name="server-host" value="127.0.0.1"/>
+    <param name="server-port" value="12201"/>
+    <param name="loglevel" value="warning"/>
+    <!-- Protocol: tcp (default, recommended) or udp -->
+    <param name="protocol" value="tcp"/>
+    <!-- Maximum number of log messages to buffer when server is unreachable -->
+    <param name="queue-size" value="25000"/>
+    <!-- Base reconnect delay in milliseconds (doubles on each failure, up to reconnect-max-interval) -->
+    <!--param name="reconnect-interval" value="1000"/-->
+    <!-- Maximum reconnect backoff in milliseconds -->
+    <!--param name="reconnect-max-interval" value="30000"/-->
+    <!-- How often to re-resolve the server hostname, in seconds (UDP only; TCP re-resolves on reconnect) -->
+    <!--param name="dns-resolve-interval" value="60"/-->
+    <!-- value of the ident field in the graylog message -->
+    <!-- param name="ident" value="my-freeswitch-instance"/ -->
+    <!-- Uncomment if using logstash w/ gelf.rb -->
+    <!--param name="send-uncompressed-header" value="true"/-->
+
+    <!-- fields to add to every log associated w/ a session -->
+    <fields>
+      <!-- for example: channel variable "customer_account_number" will be the data source for the customer field in graylog2 -->
+      <!--field name="customer" variable="customer_account_number"/-->
+    </fields>
+  </settings>
+</configuration>
