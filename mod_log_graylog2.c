@@ -270,6 +270,9 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 	switch_time_t last_dns_resolve = 0;
 	char *pending_log = NULL;
 
+	(void)thread;
+	(void)obj;
+
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CONSOLE, "log_graylog2: delivery thread started\n");
 
 	switch_thread_rwlock_rdlock(globals.shutdown_rwlock);
