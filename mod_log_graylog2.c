@@ -120,15 +120,31 @@ static char *to_gelf(const switch_log_node_t *node, switch_log_level_t log_level
 }
 
 /**
- * Resolve server hostname to sockaddr
+ * Resolve server hostname to sockaddr.
+ * Returns the full linked list of addresses via ->next for multi-record DNS.
+ * Does not log on failure - callers are responsible for logging.
  */
 static switch_status_t resolve_server(switch_sockaddr_t **sa, switch_memory_pool_t *pool)
 {
 	if (switch_sockaddr_info_get(sa, globals.server_host, SWITCH_UNSPEC, globals.server_port, 0, pool) != SWITCH_STATUS_SUCCESS) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CONSOLE, "log_graylog2: DNS resolution failed for %s:%d\n", globals.server_host, globals.server_port);
 		return SWITCH_STATUS_FALSE;
 	}
 	return SWITCH_STATUS_SUCCESS;
+}
+
+/**
+ * Check if needle address is present anywhere in the resolved address set.
+ * The set is a linked list via ->next as returned by switch_sockaddr_info_get().
+ */
+static switch_bool_t addr_in_set(switch_sockaddr_t *needle, switch_sockaddr_t *set)
+{
+	switch_sockaddr_t *cur;
+	for (cur = set; cur; cur = cur->next) {
+		if (switch_cmp_addr(needle, cur, SWITCH_FALSE)) {
+			return SWITCH_TRUE;
+		}
+	}
+	return SWITCH_FALSE;
 }
 
 /**
@@ -267,7 +283,8 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 	switch_memory_pool_t *conn_pool = NULL;
 	log_graylog2_conn_state_t state = CONN_DISCONNECTED;
 	uint32_t backoff_ms;
-	switch_time_t last_dns_resolve = 0;
+	switch_time_t next_dns_check = 0;
+	uint32_t dns_resolve_failures = 0;
 	char *pending_log = NULL;
 
 	(void)thread;
@@ -294,13 +311,12 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 			/* Resolve DNS */
 			if (resolve_server(&sa, conn_pool) != SWITCH_STATUS_SUCCESS) {
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CONSOLE,
-					"log_graylog2: DNS resolution failed for %s, retry in %u ms\n",
-					globals.server_host, backoff_ms);
+					"log_graylog2: DNS resolution failed for %s:%d, retry in %u ms\n",
+					globals.server_host, globals.server_port, backoff_ms);
 				interruptible_sleep(backoff_ms);
 				backoff_ms = (backoff_ms * 2 > globals.reconnect_max_interval_ms) ? globals.reconnect_max_interval_ms : backoff_ms * 2;
 				break;
 			}
-			last_dns_resolve = switch_micro_time_now();
 
 			/* Open socket */
 			if (globals.protocol == PROTOCOL_TCP) {
@@ -318,8 +334,10 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 				break;
 			}
 
-			/* Connected - reset backoff */
+			/* Connected - reset backoff and DNS failure state */
 			backoff_ms = globals.reconnect_interval_ms;
+			dns_resolve_failures = 0;
+			next_dns_check = switch_micro_time_now() + ((switch_time_t)globals.dns_resolve_interval_sec * 1000000);
 			state = CONN_CONNECTED;
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CONSOLE,
 				"log_graylog2: connected to %s:%d via %s\n",
@@ -333,14 +351,45 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 			switch_status_t send_status;
 			switch_size_t len;
 
-			/* UDP: check DNS TTL and force reconnect if expired */
+			/* UDP: periodically re-resolve DNS and reconnect only if address changed */
 			if (globals.protocol == PROTOCOL_UDP && globals.dns_resolve_interval_sec > 0) {
 				switch_time_t now = switch_micro_time_now();
-				if ((now - last_dns_resolve) > ((switch_time_t)globals.dns_resolve_interval_sec * 1000000)) {
-					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CONSOLE,
-						"log_graylog2: DNS TTL expired, reconnecting\n");
-					state = CONN_DISCONNECTED;
-					break;
+				if (now >= next_dns_check) {
+					switch_sockaddr_t *new_sa = NULL;
+					switch_memory_pool_t *tmp_pool = NULL;
+
+					/* Always schedule next check regardless of outcome */
+					next_dns_check = now + ((switch_time_t)globals.dns_resolve_interval_sec * 1000000);
+
+					switch_core_new_memory_pool(&tmp_pool);
+					if (resolve_server(&new_sa, tmp_pool) == SWITCH_STATUS_SUCCESS) {
+						if (!addr_in_set(sa, new_sa)) {
+							/* Current address no longer in resolved set - reconnect */
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CONSOLE,
+								"log_graylog2: server address changed, reconnecting\n");
+							switch_core_destroy_memory_pool(&tmp_pool);
+							dns_resolve_failures = 0;
+							state = CONN_DISCONNECTED;
+							break;
+						}
+						/* Current address still in resolved set - no action needed */
+						dns_resolve_failures = 0;
+					} else {
+						dns_resolve_failures++;
+						if (dns_resolve_failures >= 3) {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								"log_graylog2: %u consecutive DNS re-resolve failures for %s, forcing reconnect\n",
+								dns_resolve_failures, globals.server_host);
+							switch_core_destroy_memory_pool(&tmp_pool);
+							dns_resolve_failures = 0;
+							state = CONN_DISCONNECTED;
+							break;
+						}
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							"log_graylog2: DNS re-resolve failed for %s (%u/%u), keeping current connection\n",
+							globals.server_host, dns_resolve_failures, 3);
+					}
+					switch_core_destroy_memory_pool(&tmp_pool);
 				}
 			}
 
